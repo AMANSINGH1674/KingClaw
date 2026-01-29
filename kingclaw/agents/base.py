@@ -1,6 +1,9 @@
 from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional
-from kingclaw.types import AgentRole, Message, MessageType, Session
+from typing import Any, Optional, List
+from kingclaw.types import (
+    AgentRole, Session, Task, Event, EventType, 
+    ToolCall, ToolResult, TaskStatus
+)
 import logging
 
 logger = logging.getLogger(__name__)
@@ -9,39 +12,78 @@ class BaseAgent(ABC):
     def __init__(self, role: AgentRole, name: str):
         self.role = role
         self.name = name
-        self.tools: Dict[str, Any] = {}
-        self.memory: List[Message] = []
+        self.gateway = None # Set by Gateway upon registration
 
-    def register_tool(self, tool_name: str, tool_func: Any):
-        """Registers a tool for the agent to use."""
-        self.tools[tool_name] = tool_func
-        logger.info(f"[{self.name}] Registered tool: {tool_name}")
+    def set_gateway(self, gateway):
+        self.gateway = gateway
 
     @abstractmethod
-    async def process(self, message: Message, session: Session) -> Optional[Message]:
+    async def handle_task(self, session: Session, task: Task):
         """
-        Process an incoming message and return a response.
+        Process an assigned task.
         Must be implemented by subclasses.
         """
         pass
 
+    async def handle_tool_result(self, session: Session, tool_call: ToolCall, result: ToolResult):
+        """
+        Handle the result of a tool call.
+        Default implementation logs it; override if complex logic needed.
+        """
+        logger.info(f"[{self.name}] Received tool result for {tool_call.tool_name}: {result.status}")
+
+    async def emit_tool_call(self, session_id: str, tool_name: str, arguments: dict, task_id: Optional[str] = None):
+        """Helper to emit a TOOL_CALLED event."""
+        if not self.gateway:
+            raise RuntimeError("Gateway not linked")
+
+        tool_call = ToolCall(
+            tool_name=tool_name,
+            arguments=arguments,
+            agent=self.role,
+            task_id=task_id
+        )
+        
+        event = Event(
+            type=EventType.TOOL_CALLED,
+            source=self.role,
+            content=tool_call,
+            task_id=task_id
+        )
+        await self.gateway.emit_event(session_id, event)
+
+    async def emit_subtask(self, session_id: str, task: Task):
+        """Helper to emit a TASK_CREATED event for a subtask."""
+        if not self.gateway:
+            raise RuntimeError("Gateway not linked")
+            
+        event = Event(
+            type=EventType.TASK_CREATED,
+            source=self.role,
+            content=task
+        )
+        await self.gateway.emit_event(session_id, event)
+
+    async def complete_task(self, session_id: str, task_id: str, result: Any):
+        """Helper to mark a task as COMPLETED."""
+        if not self.gateway:
+            raise RuntimeError("Gateway not linked")
+            
+        update_content = {
+            "status": TaskStatus.COMPLETED,
+            "result": result
+        }
+        
+        event = Event(
+            type=EventType.TASK_UPDATED,
+            source=self.role,
+            content=update_content,
+            task_id=task_id
+        )
+        await self.gateway.emit_event(session_id, event)
+
     def log(self, content: str, level: str = "info"):
-        """Emits a log message."""
-        # In a real system, this might send a structured log message to the gateway
         if level == "error":
             logger.error(f"[{self.name}] {content}")
         else:
             logger.info(f"[{self.name}] {content}")
-
-    async def execute_tool(self, tool_name: str, **kwargs) -> Any:
-        """Executes a registered tool."""
-        if tool_name not in self.tools:
-            raise ValueError(f"Tool {tool_name} not found in agent {self.name}")
-        
-        self.log(f"Executing tool: {tool_name} with args: {kwargs}")
-        try:
-            result = await self.tools[tool_name](**kwargs)
-            return result
-        except Exception as e:
-            self.log(f"Tool execution failed: {e}", level="error")
-            raise e
