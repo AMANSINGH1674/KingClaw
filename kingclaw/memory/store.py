@@ -1,71 +1,87 @@
-from typing import List, Optional, Dict
-from kingclaw.types import KnowledgeItem
-import uuid
-from datetime import datetime
+"""Append-only knowledge store with keyword-based vector search stub."""
+
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+from kingclaw.types import KnowledgeItem, _new_id
+
+logger = logging.getLogger(__name__)
+
 
 class VectorStore:
-    """
-    Abstract base class for vector storage.
-    For now, implemented as a simple in-memory list with dummy similarity.
-    """
-    def __init__(self):
-        self.items: List[KnowledgeItem] = []
+    """In-memory vector store with keyword similarity.
 
-    def add(self, item: KnowledgeItem):
-        self.items.append(item)
+    Drop-in replacement target for ChromaDB / FAISS.
+    """
 
-    def search(self, query: str, limit: int = 5) -> List[KnowledgeItem]:
-        # TODO: Implement real vector search (e.g. using embeddings)
-        # For now, simple keyword matching on content
-        results = []
+    def __init__(self) -> None:
+        self._items: list[KnowledgeItem] = []
+
+    @property
+    def size(self) -> int:
+        return len(self._items)
+
+    def add(self, item: KnowledgeItem) -> None:
+        self._items.append(item)
+
+    def search(self, query: str, limit: int = 5) -> list[KnowledgeItem]:
         query_terms = query.lower().split()
-        for item in self.items:
-            score = 0
+        scored: list[tuple[int, KnowledgeItem]] = []
+        for item in self._items:
             content_lower = item.content.lower()
-            for term in query_terms:
-                if term in content_lower:
-                    score += 1
+            score = sum(1 for term in query_terms if term in content_lower)
             if score > 0:
-                results.append((score, item))
-        
-        results.sort(key=lambda x: x[0], reverse=True)
-        return [r[1] for r in results[:limit]]
+                scored.append((score, item))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in scored[:limit]]
+
+    def clear(self) -> None:
+        self._items.clear()
+
 
 class MemoryStore:
-    def __init__(self):
-        self.vector_store = VectorStore()
-        # Map ID -> KnowledgeItem for fast retrieval
-        self.knowledge_graph: Dict[str, KnowledgeItem] = {}
+    """Append-only knowledge store with graph index and vector search."""
 
-    def add(self, item: KnowledgeItem):
-        """
-        Append-only addition.
-        If this item supersedes another, we update the old one's metadata?
-        No, we just add the new one. The old one remains.
-        """
+    def __init__(self) -> None:
+        self._vector_store = VectorStore()
+        self._knowledge_graph: dict[str, KnowledgeItem] = {}
+
+    @property
+    def size(self) -> int:
+        return len(self._knowledge_graph)
+
+    def add(self, item: KnowledgeItem) -> KnowledgeItem:
+        """Append a knowledge item. Returns the item with guaranteed ID."""
         if not item.id:
-            item.id = str(uuid.uuid4())
-        
-        # Check for conflicts/supersedes
-        if item.supersedes:
-            old_item = self.knowledge_graph.get(item.supersedes)
-            if old_item:
-                # We don't mutate content, but maybe we mark it as outdated in metadata?
-                # Or we just rely on the new item existing.
-                # Let's add a metadata flag to the old item if we strictly want append-only log 
-                # but allow metadata updates for query efficiency.
-                # Strictly append-only means NO updates.
-                # So we just store the new item. Queries should prefer newer items.
-                pass
+            item = item.model_copy(update={"id": _new_id()})
 
-        self.knowledge_graph[item.id] = item
-        self.vector_store.add(item)
-        
+        if item.supersedes and item.supersedes in self._knowledge_graph:
+            logger.info(f"Knowledge item {item.id} supersedes {item.supersedes}")
+
+        self._knowledge_graph[item.id] = item
+        self._vector_store.add(item)
+        logger.debug(f"Added knowledge item {item.id} (total: {self.size})")
+        return item
+
     def get(self, item_id: str) -> Optional[KnowledgeItem]:
-        return self.knowledge_graph.get(item_id)
+        return self._knowledge_graph.get(item_id)
 
-    def search(self, query: str, limit: int = 5) -> List[KnowledgeItem]:
-        return self.vector_store.search(query, limit)
+    def search(self, query: str, limit: int = 5) -> list[KnowledgeItem]:
+        return self._vector_store.search(query, limit)
 
-    def get_all(self) -> List[KnowledgeItem]:
-        return list(self.knowledge_graph.values())
+    def get_all(self) -> list[KnowledgeItem]:
+        return list(self._knowledge_graph.values())
+
+    def get_by_source(self, source_url: str) -> list[KnowledgeItem]:
+        """Retrieve all knowledge items from a given source URL."""
+        return [
+            item
+            for item in self._knowledge_graph.values()
+            if item.source_url == source_url
+        ]
+
+    def clear(self) -> None:
+        self._knowledge_graph.clear()
+        self._vector_store.clear()

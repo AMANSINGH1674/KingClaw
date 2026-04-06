@@ -1,89 +1,136 @@
+"""KingClaw Gateway: Control plane with dependency-based dispatch, hooks, and metrics."""
+
+from __future__ import annotations
+
 import asyncio
 import logging
-from typing import Dict, List, Optional, Callable, Awaitable, Set, Any
+import time
+from typing import Any, Callable, Optional
+
+from kingclaw.config import GatewayConfig
+from kingclaw.errors import SessionNotFoundError
+from kingclaw.hooks import HookPhase, HookRegistry
 from kingclaw.types import (
-    Session, Event, EventType, Task, TaskStatus, AgentRole, 
-    ToolCall, ToolResult
+    AgentRole,
+    Event,
+    EventType,
+    Session,
+    Task,
+    TaskStatus,
+    ToolCall,
+    ToolResult,
+    _utc_now,
 )
-from datetime import datetime
-import uuid
 
 logger = logging.getLogger(__name__)
 
-# Type definition for a route handler
-# A handler takes (session, event) and returns a list of new Tasks or Events
-RouteHandler = Callable[[Session, Event], Awaitable[None]]
 
 class RoutingTable:
-    def __init__(self):
-        # Map (Source Role, Event Type) -> List[Target Role]
-        # But actually, we want to map to a handler logic that might create tasks
-        self._routes: Dict[tuple[AgentRole, EventType], List[AgentRole]] = {}
+    def __init__(self) -> None:
+        self._routes: dict[tuple[AgentRole, EventType], list[AgentRole]] = {}
 
-    def add_route(self, source: AgentRole, event_type: EventType, targets: List[AgentRole]):
+    def add_route(
+        self, source: AgentRole, event_type: EventType, targets: list[AgentRole]
+    ) -> None:
         self._routes[(source, event_type)] = targets
 
-    def get_targets(self, source: AgentRole, event_type: EventType) -> List[AgentRole]:
+    def get_targets(
+        self, source: AgentRole, event_type: EventType
+    ) -> list[AgentRole]:
         return self._routes.get((source, event_type), [])
 
+
 class KingclawGateway:
-    def __init__(self):
-        self.agents: Dict[AgentRole, Any] = {} # Typed as Any to avoid circular import for now
-        self.sessions: Dict[str, Session] = {}
+    def __init__(self, config: Optional[GatewayConfig] = None) -> None:
+        self.config = config or GatewayConfig()
+        self.agents: dict[AgentRole, Any] = {}
+        self.sessions: dict[str, Session] = {}
         self.routing_table = RoutingTable()
-        self.tool_registry: Dict[str, Callable] = {} # Map tool_name -> implementation
-        self.agent_permissions: Dict[AgentRole, Set[str]] = {} # Map role -> allowed tool names
-        
-        # Initialize default routes
+        self.tool_registry: dict[str, Callable] = {}
+        self.tool_metadata: dict[str, dict[str, Any]] = {}
+        self.agent_permissions: dict[AgentRole, set[str]] = {}
+        self.hooks = HookRegistry()
+
+        # Completion signals: session_id -> asyncio.Event
+        self._completion_events: dict[str, asyncio.Event] = {}
+
         self._init_routes()
 
-    def _init_routes(self):
-        # 1. User Task -> Planner
-        self.routing_table.add_route(AgentRole.USER, EventType.TASK_CREATED, [AgentRole.PLANNER])
-        
-        # 2. Planner Task Created -> Assigned Agent (Handled by task assignment logic, not generic event routing)
-        # However, we can use event routing for observability or side effects.
-        
-        # 3. Task Completed (by anyone) -> Planner (to update plan/check next steps)
-        # self.routing_table.add_route(AgentRole.ANY, EventType.TASK_UPDATED, [AgentRole.PLANNER]) 
-        # (Logic will be handled in _handle_task_update)
+    def _init_routes(self) -> None:
+        self.routing_table.add_route(
+            AgentRole.USER, EventType.TASK_CREATED, [AgentRole.PLANNER]
+        )
 
-    def register_agent(self, agent: Any, allowed_tools: List[str] = []):
-        """Registers an agent with the gateway."""
+    # --- Registration ---
+
+    def register_agent(
+        self, agent: Any, allowed_tools: Optional[list[str]] = None
+    ) -> None:
+        allowed = allowed_tools or []
         self.agents[agent.role] = agent
-        self.agent_permissions[agent.role] = set(allowed_tools)
-        logger.info(f"[Gateway] Registered agent: {agent.name} ({agent.role}) with tools: {allowed_tools}")
+        self.agent_permissions[agent.role] = set(allowed)
+        logger.info(
+            f"[Gateway] Registered agent: {agent.name} ({agent.role.value}) "
+            f"tools={allowed}"
+        )
 
-    def register_tool(self, name: str, func: Callable):
+    def register_tool(
+        self,
+        name: str,
+        func: Callable,
+        *,
+        concurrent_safe: bool = True,
+        timeout_seconds: float = 30.0,
+    ) -> None:
         self.tool_registry[name] = func
+        self.tool_metadata[name] = {
+            "concurrent_safe": concurrent_safe,
+            "timeout_seconds": timeout_seconds,
+        }
         logger.info(f"[Gateway] Registered tool: {name}")
 
+    # --- Session Lifecycle ---
+
     def create_session(self, user_goal: str) -> Session:
+        import uuid
+
         session_id = str(uuid.uuid4())
         session = Session(id=session_id, user_goal=user_goal)
         self.sessions[session_id] = session
+        self._completion_events[session_id] = asyncio.Event()
         logger.info(f"[Gateway] Created session {session_id}")
         return session
 
-    def get_session(self, session_id: str) -> Optional[Session]:
-        return self.sessions.get(session_id)
-
-    async def emit_event(self, session_id: str, event: Event):
-        """
-        Core Event Loop Entry Point.
-        1. Log Event
-        2. Store Event in Session
-        3. Route Event
-        """
-        session = self.get_session(session_id)
+    def get_session(self, session_id: str) -> Session:
+        session = self.sessions.get(session_id)
         if not session:
-            logger.error(f"[Gateway] Session {session_id} not found")
-            return
+            raise SessionNotFoundError(session_id)
+        return session
 
+    async def wait_for_completion(
+        self, session_id: str, timeout: Optional[float] = None
+    ) -> Session:
+        """Block until all tasks in the session are terminal (completed/failed/cancelled)."""
+        effective_timeout = timeout or self.config.session_timeout_seconds
+        evt = self._completion_events.get(session_id)
+        if not evt:
+            raise SessionNotFoundError(session_id)
+        try:
+            await asyncio.wait_for(evt.wait(), timeout=effective_timeout)
+        except asyncio.TimeoutError:
+            logger.warning(f"[Gateway] Session {session_id} timed out after {effective_timeout}s")
+        return self.get_session(session_id)
+
+    # --- Event Loop ---
+
+    async def emit_event(self, session_id: str, event: Event) -> None:
+        session = self.get_session(session_id)
         session.events.append(event)
-        logger.info(f"[Gateway] Event: {event.type} from {event.source} | Task: {event.task_id}")
+        logger.info(
+            f"[Gateway] Event: {event.type.value} from {event.source.value} | "
+            f"Task: {event.task_id or '(none)'}"
+        )
 
-        # Handle specific event types
         if event.type == EventType.TASK_CREATED:
             await self._handle_new_task(session, event)
         elif event.type == EventType.TASK_UPDATED:
@@ -93,166 +140,290 @@ class KingclawGateway:
         elif event.type == EventType.ERROR:
             logger.error(f"[Gateway] Error reported: {event.content}")
 
-        # Generic Routing (if needed for other agents to observe)
-        targets = self.routing_table.get_targets(event.source, event.type)
-        for target in targets:
-            # Dispatch to other agents if they subscribe to this event
-            # For now, most logic is Task-driven, so strict event routing is minimal
-            pass
+    # --- Task Handling ---
 
-    async def _handle_new_task(self, session: Session, event: Event):
-        """
-        When a TASK_CREATED event occurs:
-        1. Parse the Task from event content
-        2. Add to session.tasks
-        3. Dispatch to assigned agent
-        """
+    async def _handle_new_task(self, session: Session, event: Event) -> None:
         try:
             task_data = event.content
-            # If content is already a Task object, use it, else dict
-            if isinstance(task_data, Task):
-                task = task_data
-            else:
-                task = Task(**task_data)
-            
+            task = task_data if isinstance(task_data, Task) else Task(**task_data)
+
             session.tasks[task.id] = task
-            logger.info(f"[Gateway] Scheduled Task {task.id}: {task.description} -> {task.assigned_to}")
+            session.metrics.tasks_created += 1
+            logger.info(
+                f"[Gateway] Scheduled task {task.id[:8]}...: "
+                f"{task.description} -> {task.assigned_to}"
+            )
 
             if task.assigned_to:
-                await self._dispatch_task_to_agent(session, task)
+                if self._dependencies_met(session, task):
+                    await self._dispatch_task(session, task)
+                else:
+                    task.status = TaskStatus.BLOCKED
+                    logger.info(f"[Gateway] Task {task.id[:8]}... BLOCKED on dependencies")
             else:
-                logger.warning(f"[Gateway] Task {task.id} has no assignee.")
+                logger.warning(f"[Gateway] Task {task.id[:8]}... has no assignee")
 
-        except Exception as e:
-            logger.error(f"[Gateway] Failed to schedule task: {e}")
+        except Exception as exc:
+            logger.error(f"[Gateway] Failed to schedule task: {exc}")
 
-    async def _handle_task_update(self, session: Session, event: Event):
-        """
-        When a task is updated (e.g. completed), check for dependencies or next steps.
-        """
+    async def _handle_task_update(self, session: Session, event: Event) -> None:
         task_id = event.task_id
         if not task_id or task_id not in session.tasks:
             return
 
         task = session.tasks[task_id]
-        new_status = event.content.get("status") if isinstance(event.content, dict) else None
-        
+        content = event.content if isinstance(event.content, dict) else {}
+
+        new_status = content.get("status")
         if new_status:
             task.status = new_status
-            task.updated_at = datetime.now()
-        
-        if "result" in event.content:
-            task.result = event.content["result"]
-        
-        if task.status == TaskStatus.COMPLETED:
-            logger.info(f"[Gateway] Task {task.id} COMPLETED.")
-            # Notify Planner or check for dependent tasks?
-            # In a robust system, the Planner might subscribe to this.
-            # For now, let's assume the Planner checks status periodically or is triggered.
-            pass
+            task.updated_at = _utc_now()
 
-    async def _dispatch_task_to_agent(self, session: Session, task: Task):
+        if "result" in content:
+            task.result = content["result"]
+
+        if task.status == TaskStatus.COMPLETED:
+            session.metrics.tasks_completed += 1
+            logger.info(f"[Gateway] Task {task.id[:8]}... COMPLETED")
+            await self._check_unblocked_tasks(session)
+            self._check_session_completion(session)
+
+        elif task.status == TaskStatus.FAILED:
+            session.metrics.tasks_failed += 1
+            logger.error(f"[Gateway] Task {task.id[:8]}... FAILED")
+            if task.retry_count < task.max_retries:
+                await self._retry_task(session, task)
+            else:
+                self._check_session_completion(session)
+
+    # --- Dependency Resolution ---
+
+    def _dependencies_met(self, session: Session, task: Task) -> bool:
+        for dep_id in task.dependencies:
+            dep = session.tasks.get(dep_id)
+            if not dep or dep.status != TaskStatus.COMPLETED:
+                return False
+        return True
+
+    async def _check_unblocked_tasks(self, session: Session) -> None:
+        """After a task completes, dispatch any tasks whose dependencies are now met."""
+        for task in list(session.tasks.values()):
+            if task.status in (TaskStatus.PENDING, TaskStatus.BLOCKED):
+                if task.assigned_to and self._dependencies_met(session, task):
+                    await self._dispatch_task(session, task)
+
+    def _check_session_completion(self, session: Session) -> None:
+        """Signal completion if all tasks are terminal."""
+        terminal = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+        all_done = all(t.status in terminal for t in session.tasks.values())
+        if all_done and session.tasks:
+            evt = self._completion_events.get(session.id)
+            if evt and not evt.is_set():
+                logger.info(f"[Gateway] Session {session.id[:8]}... ALL TASKS DONE")
+                evt.set()
+
+    # --- Task Dispatch ---
+
+    async def _dispatch_task(self, session: Session, task: Task) -> None:
+        if not task.assigned_to:
+            logger.error("[Gateway] Task has no assignee for dispatch")
+            return
         agent = self.agents.get(task.assigned_to)
         if not agent:
-            logger.error(f"[Gateway] Agent {task.assigned_to} not found.")
+            logger.error(f"[Gateway] Agent {task.assigned_to} not registered")
             return
 
-        # Update status
         task.status = TaskStatus.IN_PROGRESS
-        
-        # Async call to agent
+        task.updated_at = _utc_now()
+
+        # Run pre-dispatch hooks
+        if self.config.enable_hooks:
+            await self.hooks.run(
+                HookPhase.PRE_DISPATCH,
+                session,
+                {"task": task, "agent_role": task.assigned_to},
+            )
+
         try:
-            # We don't await the result directly in the event loop if we want parallelism,
-            # but for safety/simplicity in this stage, we await.
-            # The agent should return an Event (e.g. TASK_UPDATED, TOOL_CALLED)
             await agent.handle_task(session, task)
-        except Exception as e:
-            logger.error(f"[Gateway] Agent {agent.role} failed to handle task: {e}")
+        except Exception as exc:
+            logger.error(f"[Gateway] Agent {agent.role.value} failed: {exc}")
             fail_event = Event(
                 type=EventType.ERROR,
                 source=agent.role,
-                content=str(e),
-                task_id=task.id
+                content=str(exc),
+                task_id=task.id,
             )
             await self.emit_event(session.id, fail_event)
 
-    async def _handle_tool_call(self, session: Session, event: Event):
-        """
-        Intercepts TOOL_CALLED, validates permission, executes, and emits TOOL_RESULT.
-        """
-        tool_call_data = event.content
-        if isinstance(tool_call_data, ToolCall):
-            tool_call = tool_call_data
-        else:
-            tool_call = ToolCall(**tool_call_data)
-
-        # 1. Permission Check
-        allowed_tools = self.agent_permissions.get(event.source, set())
-        if tool_call.tool_name not in allowed_tools:
-            logger.error(f"[Gateway] SECURITY ALERT: Agent {event.source} tried to call unauthorized tool '{tool_call.tool_name}'")
-            # Emit error result
-            result = ToolResult(
-                call_id=tool_call.id,
-                output="Permission Denied: Unauthorized tool.",
-                status="error"
+        # Run post-dispatch hooks
+        if self.config.enable_hooks:
+            await self.hooks.run(
+                HookPhase.POST_DISPATCH,
+                session,
+                {"task": task, "agent_role": task.assigned_to},
             )
-        else:
-            # 2. Execution
-            tool_func = self.tool_registry.get(tool_call.tool_name)
-            if not tool_func:
+
+    # --- Retry ---
+
+    async def _retry_task(self, session: Session, task: Task) -> None:
+        task.retry_count += 1
+        session.metrics.retries += 1
+        delay = min(
+            self.config.retry.base_delay_seconds
+            * (self.config.retry.exponential_base ** (task.retry_count - 1)),
+            self.config.retry.max_delay_seconds,
+        )
+        logger.info(
+            f"[Gateway] Retrying task {task.id[:8]}... "
+            f"(attempt {task.retry_count}/{task.max_retries}) after {delay:.1f}s"
+        )
+        await asyncio.sleep(delay)
+        task.status = TaskStatus.PENDING
+        await self._dispatch_task(session, task)
+
+    # --- Tool Execution ---
+
+    async def _handle_tool_call(self, session: Session, event: Event) -> None:
+        tool_call_data = event.content
+        tool_call = (
+            tool_call_data
+            if isinstance(tool_call_data, ToolCall)
+            else ToolCall(**tool_call_data)
+        )
+
+        session.metrics.tool_calls += 1
+
+        # Run pre-tool hooks
+        if self.config.enable_hooks:
+            hook_ctx = await self.hooks.run(
+                HookPhase.PRE_TOOL,
+                session,
+                {"tool_call": tool_call, "agent": event.source},
+            )
+            if hook_ctx.get("block"):
+                logger.warning(f"[Gateway] Tool call blocked by hook: {tool_call.tool_name}")
                 result = ToolResult(
                     call_id=tool_call.id,
-                    output=f"Tool {tool_call.tool_name} not found.",
-                    status="error"
+                    output="Blocked by pre-tool hook",
+                    status="error",
                 )
-            else:
-                try:
-                    logger.info(f"[Gateway] Executing Tool: {tool_call.tool_name} Args: {tool_call.arguments}")
-                    output = await tool_func(**tool_call.arguments)
-                    result = ToolResult(
-                        call_id=tool_call.id,
-                        output=output,
-                        status="success"
-                    )
-                except Exception as e:
-                    logger.error(f"[Gateway] Tool Execution Failed: {e}")
-                    result = ToolResult(
-                        call_id=tool_call.id,
-                        output=str(e),
-                        status="error"
-                    )
+                await self._emit_tool_result(session, tool_call, result, event.source)
+                return
 
-        # 3. Emit Result Event
+        # Permission check
+        allowed_tools = self.agent_permissions.get(event.source, set())
+        if tool_call.tool_name not in allowed_tools:
+            session.metrics.tool_errors += 1
+            logger.error(
+                f"[Gateway] SECURITY: {event.source.value} unauthorized for "
+                f"'{tool_call.tool_name}'"
+            )
+            result = ToolResult(
+                call_id=tool_call.id,
+                output="Permission denied: unauthorized tool",
+                status="error",
+            )
+            await self._emit_tool_result(session, tool_call, result, event.source)
+            return
+
+        # Execute
+        tool_func = self.tool_registry.get(tool_call.tool_name)
+        if not tool_func:
+            session.metrics.tool_errors += 1
+            result = ToolResult(
+                call_id=tool_call.id,
+                output=f"Tool '{tool_call.tool_name}' not found",
+                status="error",
+            )
+            await self._emit_tool_result(session, tool_call, result, event.source)
+            return
+
+        meta = self.tool_metadata.get(tool_call.tool_name, {})
+        timeout = meta.get("timeout_seconds", 30.0)
+
+        start = time.monotonic()
+        try:
+            logger.info(
+                f"[Gateway] Executing tool: {tool_call.tool_name} "
+                f"args={tool_call.arguments}"
+            )
+            output = await asyncio.wait_for(
+                tool_func(**tool_call.arguments), timeout=timeout
+            )
+            duration_ms = (time.monotonic() - start) * 1000
+            result = ToolResult(
+                call_id=tool_call.id,
+                output=output,
+                status="success",
+                duration_ms=duration_ms,
+            )
+            session.metrics.total_tool_duration_ms += duration_ms
+        except asyncio.TimeoutError:
+            session.metrics.tool_errors += 1
+            duration_ms = (time.monotonic() - start) * 1000
+            result = ToolResult(
+                call_id=tool_call.id,
+                output=f"Tool '{tool_call.tool_name}' timed out after {timeout}s",
+                status="error",
+                duration_ms=duration_ms,
+            )
+        except Exception as exc:
+            session.metrics.tool_errors += 1
+            duration_ms = (time.monotonic() - start) * 1000
+            logger.error(f"[Gateway] Tool execution failed: {exc}")
+            result = ToolResult(
+                call_id=tool_call.id,
+                output=str(exc),
+                status="error",
+                duration_ms=duration_ms,
+            )
+
+        # Post-tool hooks
+        if self.config.enable_hooks:
+            await self.hooks.run(
+                HookPhase.POST_TOOL,
+                session,
+                {"tool_call": tool_call, "result": result},
+            )
+
+        await self._emit_tool_result(session, tool_call, result, event.source)
+
+    async def _emit_tool_result(
+        self,
+        session: Session,
+        tool_call: ToolCall,
+        result: ToolResult,
+        source_agent: AgentRole,
+    ) -> None:
         result_event = Event(
             type=EventType.TOOL_RESULT,
             source=AgentRole.SYSTEM,
             content=result,
-            task_id=tool_call.task_id
+            task_id=tool_call.task_id,
         )
         await self.emit_event(session.id, result_event)
-        
-        # 4. Notify Agent that result is ready (Callback)
-        # We need to call the agent back with the result so it can continue execution
-        agent = self.agents.get(event.source)
+
+        agent = self.agents.get(source_agent)
         if agent:
-             await agent.handle_tool_result(session, tool_call, result)
+            await agent.handle_tool_result(session, tool_call, result)
 
+    # --- Session Entry Point ---
 
-    async def run_session(self, user_goal: str):
+    async def run_session(self, user_goal: str) -> Session:
         session = self.create_session(user_goal)
-        
-        # Create Initial Task
+
         init_task = Task(
             description=user_goal,
             assigned_to=AgentRole.PLANNER,
-            status=TaskStatus.PENDING
+            status=TaskStatus.PENDING,
         )
-        
+
         event = Event(
             type=EventType.TASK_CREATED,
             source=AgentRole.USER,
-            content=init_task
+            content=init_task,
         )
-        
+
         await self.emit_event(session.id, event)
         return session

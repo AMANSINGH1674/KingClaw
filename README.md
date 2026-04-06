@@ -1,237 +1,297 @@
-# KingClaw 🦀👑
+# KingClaw
 
-**A Local-First, Task-Driven, Multi-Agent Intelligence System**
+**Local-First, Task-Driven, Multi-Agent Intelligence System**
 
-> "Not just a scraper. Not just a chatbot. A persistent intelligence system."
-
-KingClaw is a production-grade, modular, agentic framework designed to perform deep research, web crawling, and knowledge synthesis. Unlike traditional monolithic bots, KingClaw uses a **Gateway Architecture** to orchestrate a swarm of specialized agents via **Task-Based Execution**.
+KingClaw is a modular agentic framework for deep research, web crawling, and knowledge synthesis. A central **Gateway** orchestrates a swarm of specialized agents through **dependency-based task scheduling**, **event sourcing**, and **strict tool permissions**.
 
 It is designed to be:
-*   **Local-First**: You own the data and the runtime.
-*   **Task-Driven**: Everything is a trackable task with a lifecycle.
-*   **Event-Sourced**: Every action is an observable structured event.
-*   **Secure**: Agents have strict permissions and cannot execute unauthorized tools.
+
+- **Local-First** — you own the data and the runtime. No cloud APIs holding your session state.
+- **Task-Driven** — every unit of work is a trackable `Task` with a full lifecycle, dependencies, retry budget, and priority.
+- **Event-Sourced** — every action is an immutable `Event` appended to the session log.
+- **Secure** — agents can only call tools they are explicitly granted. Violations are logged as security alerts.
 
 ---
 
-## 📖 Table of Contents
+## Architecture
 
-- [Core Philosophy](#-core-philosophy)
-- [Architecture](#-architecture)
-  - [The Gateway (Control Plane)](#1-the-gateway-control-plane)
-  - [The Agent Swarm](#2-the-agent-swarm)
-  - [Memory & Knowledge](#3-memory--knowledge)
-- [Getting Started](#-getting-started)
-- [Project Structure](#-project-structure)
-- [Detailed Component Guide](#-detailed-component-guide)
-- [Developer Guide](#-developer-guide)
-- [Roadmap](#-roadmap)
+KingClaw follows a **Hub-and-Spoke** model. The Gateway is the control plane; agents are stateless workers.
 
----
-
-## 🧠 Core Philosophy
-
-1.  **Local-First Execution**: You control the machine, the data, and the agents. No black-box cloud APIs holding your session state.
-2.  **Gateway-Orchestrated**: Intelligence is decoupled from orchestration. A "dumb" Gateway routes tasks and events between "smart" Agents based on a routing table.
-3.  **Task-Driven Agency**: Agents don't just "chat". They accept assigned `Tasks`, perform work, and report `Results`.
-4.  **Tool-Driven**: Agents interact with the world strictly via registered Tools (e.g., `browser`, `search`). Permissions are enforced by the Gateway.
-5.  **Observable Loops**: Every decision, tool call, and state change is emitted as a structured `Event` (e.g., `TASK_CREATED`, `TOOL_CALLED`, `KNOWLEDGE_ADDED`).
-6.  **Append-Only Knowledge**: Facts are stored in an immutable log, preserving the history of what was known and when.
-
----
-
-## 🏗 Architecture
-
-KingClaw follows a **Hub-and-Spoke** model managed by the Gateway.
-
-```mermaid
-graph TD
-    User[User Input] --> Gateway
-    
-    subgraph "Control Plane"
-        Gateway[KingClaw Gateway]
-        Router[Routing Table]
-    end
-    
-    subgraph "Agent Swarm"
-        Gateway <-->|Task/Event| Planner[Planner Agent]
-        Gateway <-->|Task/Event| Discovery[Discovery Agent]
-        Gateway <-->|Task/Event| Crawler[Crawler Agent]
-        Gateway <-->|Task/Event| Understanding[Understanding Agent]
-        Gateway <-->|Task/Event| Reasoning[Reasoning Agent]
-        Gateway <-->|Task/Event| Synthesis[Synthesis Agent]
-    end
-    
-    subgraph "Infrastructure"
-        Discovery -.-> SearchTool
-        Crawler -.-> BrowserTool
-        Reasoning -.-> MemoryStore
-    end
+```
+                         ┌──────────────────────┐
+                         │     User Input        │
+                         └──────────┬─────────────┘
+                                    │
+                         ┌──────────▼─────────────┐
+                         │   KingClaw Gateway      │
+                         │                         │
+                         │  - Routing Table        │
+                         │  - Task Scheduler       │
+                         │  - Dependency Resolver  │
+                         │  - Hook Registry        │
+                         │  - Permission Enforcer  │
+                         │  - Metrics Collector    │
+                         └──┬──┬──┬──┬──┬──┬──────┘
+                            │  │  │  │  │  │
+              ┌─────────────┘  │  │  │  │  └──────────────┐
+              │         ┌──────┘  │  │  └───────┐         │
+              ▼         ▼         ▼  ▼          ▼         ▼
+         ┌─────────┬─────────┬─────────┬─────────┬─────────┬─────────┐
+         │ Planner │Discovery│ Crawler │Underst. │Reasoning│Synthesis│
+         └─────────┴────┬────┴────┬────┴─────────┴────┬────┴─────────┘
+                        │         │                    │
+                   search tool  browser tool     MemoryStore
 ```
 
-### 1. The Gateway (Control Plane)
-Located at [`kingclaw/gateway/core.py`](kingclaw/gateway/core.py).
-*   **Role**: The central nervous system.
-*   **Responsibility**: 
-    *   **Task Scheduling**: Tracks lifecycle (`PENDING` -> `IN_PROGRESS` -> `COMPLETED`).
-    *   **Routing**: Dispatches tasks to agents based on `RoutingTable`.
-    *   **Security**: Intercepts `TOOL_CALLED` events and verifies permissions.
-    *   **Observability**: Aggregates all events into a session log.
+### The Gateway (Control Plane)
 
-### 2. The Agent Swarm
-Located at [`kingclaw/agents/impl.py`](kingclaw/agents/impl.py).
-Agents are specialized workers implementing a strict contract.
+[`kingclaw/gateway/core.py`](kingclaw/gateway/core.py)
+
+- **Task Scheduling** — tracks lifecycle: `PENDING` → `BLOCKED` → `IN_PROGRESS` → `COMPLETED` / `FAILED`
+- **Dependency Resolution** — tasks with unmet dependencies are `BLOCKED` and auto-dispatched when all dependencies complete
+- **Tool Permission Enforcement** — intercepts every `TOOL_CALLED` event and verifies the calling agent is authorized
+- **Hook System** — pre/post hooks on tool execution and task dispatch (fail-open: a broken hook never blocks the pipeline)
+- **Retry with Backoff** — failed tasks retry automatically with configurable exponential backoff
+- **Metrics** — tracks tasks created/completed/failed, tool calls/errors/duration, knowledge items, retries
+- **Completion Signaling** — `asyncio.Event`-based; no polling or sleep loops
+
+### The Agent Swarm
+
+[`kingclaw/agents/impl.py`](kingclaw/agents/impl.py)
+
+All agents inherit from [`BaseAgent`](kingclaw/agents/base.py) and implement `handle_task()`.
 
 | Agent | Role | Input | Output | Tools |
-| :--- | :--- | :--- | :--- | :--- |
-| **Planner** | Strategist | User Goal | Task Dependency Chain | LLM |
-| **Discovery** | Scout | Topic/Query | Candidate URLs | `search` |
-| **Crawler** | Gatherer | List of URLs | Raw Content | `browser` |
-| **Understanding** | Analyst | Raw Content | Structured Entities | LLM |
-| **Reasoning** | Judge | Structured Data | Validated Facts | Memory Store |
-| **Synthesis** | Writer | Validated Facts | Final Report | LLM |
+|:---|:---|:---|:---|:---|
+| **Planner** | Strategist | User goal | Dependency chain of 5 tasks | — |
+| **Discovery** | Scout | Topic/query | Candidate URLs | `search` |
+| **Crawler** | Gatherer | List of URLs | Raw page content | `browser` |
+| **Understanding** | Analyst | Raw content | Structured summaries | — |
+| **Reasoning** | Judge | Structured data | Validated facts in MemoryStore | — |
+| **Synthesis** | Writer | Validated facts | Final report with metrics | — |
 
-### 3. Memory & Knowledge
-Located at [`kingclaw/memory/store.py`](kingclaw/memory/store.py).
-*   **KnowledgeItem**: A discrete, validated fact with a source URL and confidence score.
-*   **Append-Only Log**: No in-place mutations. History is preserved.
-*   **Vector Store**: Semantic search capability to recall relevant facts (currently a keyword-based stub, extensible to Chroma/FAISS).
+### Memory & Knowledge
+
+[`kingclaw/memory/store.py`](kingclaw/memory/store.py)
+
+- **KnowledgeItem** — a discrete fact with source URL, confidence score, contradiction tracking, and supersession chain
+- **Append-Only** — no in-place mutations; history is preserved
+- **VectorStore** — keyword-based search stub, drop-in target for ChromaDB or FAISS
+
+### Configuration
+
+[`kingclaw/config.py`](kingclaw/config.py)
+
+All configuration is through frozen dataclasses — immutable after creation.
+
+| Config | Controls |
+|:---|:---|
+| `GatewayConfig` | Max concurrent tools, session timeout, hook toggle |
+| `RetryConfig` | Max retries, base delay, exponential base, max delay |
+| `ToolConfig` | Concurrency safety, per-tool timeout |
+| `SessionConfig` | Search result count, max crawl URLs |
+
+### Error Hierarchy
+
+[`kingclaw/errors.py`](kingclaw/errors.py)
+
+Every error carries a structured `context` dict for logging and debugging.
+
+```
+KingclawError
+├── GatewayError
+│   ├── SessionNotFoundError
+│   └── AgentNotRegisteredError
+├── ToolError
+│   ├── ToolNotFoundError
+│   ├── ToolPermissionError
+│   └── ToolExecutionError
+├── TaskError
+│   ├── TaskDependencyError
+│   └── MaxRetriesExceededError
+├── AgentError
+└── MemoryError
+```
+
+### Hook System
+
+[`kingclaw/hooks.py`](kingclaw/hooks.py)
+
+Hooks run at lifecycle phases: `PRE_TOOL`, `POST_TOOL`, `PRE_DISPATCH`, `POST_DISPATCH`, `ON_ERROR`, `ON_SESSION_COMPLETE`. They are priority-ordered and fail-open — a crashing hook is logged and skipped.
 
 ---
 
-## 🚀 Getting Started
+## Getting Started
 
 ### Prerequisites
-*   Python 3.8+
-*   `pydantic`
+
+- Python 3.11+
+- `pydantic`
 
 ### Installation
 
 ```bash
-# Clone the repository
 git clone https://github.com/AMANSINGH1674/KingClaw.git
 cd KingClaw
-
-# Install dependencies
 pip install pydantic
 ```
 
 ### Running a Session
 
-The entry point is [`main.py`](main.py), which sets up the Gateway, registers agents, and launches a sample mission.
-
 ```bash
 python3 main.py
 ```
 
-By default, it runs a research mission: *"Research the latest advancements in Solid State Batteries from 2024-2025"*.
+Default mission: *"Research the latest advancements in Solid State Batteries from 2024-2025"*
 
-It will:
-1.  **Plan** the research tasks.
-2.  **Discover** sources using the search tool.
-3.  **Crawl** the found URLs.
-4.  **Understand** and extract information.
-5.  **Validate** facts against memory.
-6.  **Synthesize** a final report.
-7.  **Save** the entire session trace to `session_log.json`.
+The pipeline:
+
+1. **Planner** decomposes the goal into a dependency chain
+2. **Discovery** searches for sources (tasks auto-dispatch as dependencies resolve)
+3. **Crawler** fetches each URL
+4. **Understanding** extracts structured summaries
+5. **Reasoning** validates facts and stores them in the knowledge base
+6. **Synthesis** compiles the final report with session metrics
+7. Session trace saved to `session_log.json`
+
+### Running Tests
+
+```bash
+pip install pytest pytest-asyncio pytest-cov
+python3 -m pytest tests/ -v
+```
+
+Coverage report:
+
+```bash
+python3 -m pytest tests/ --cov=kingclaw --cov-report=term-missing
+```
+
+Current: **74 tests, 93% coverage**.
 
 ---
 
-## 📂 Project Structure
+## Project Structure
 
-```text
+```
 KingClaw/
-├── main.py                 # Entry point: bootstrapping and execution
-├── session_log.json        # Output: Structured log of the last run
+├── main.py                     # Entry point: bootstrap and execution
+├── pytest.ini                  # Test configuration
 ├── kingclaw/
-│   ├── types.py            # Core Pydantic models (Task, Event, KnowledgeItem)
+│   ├── __init__.py             # Public API exports
+│   ├── types.py                # Pydantic models: Task, Event, Session, KnowledgeItem
+│   ├── config.py               # Frozen dataclass configuration
+│   ├── errors.py               # Custom error hierarchy with context
+│   ├── hooks.py                # Pre/post hook registry (fail-open)
 │   ├── agents/
-│   │   ├── base.py         # BaseAgent contract & helper methods
-│   │   └── impl.py         # Implementation of the 6 Core Agents
+│   │   ├── base.py             # BaseAgent contract and helpers
+│   │   └── impl.py             # 6 core agent implementations
 │   ├── gateway/
-│   │   └── core.py         # Routing Table, Task Scheduler, Event Bus
+│   │   └── core.py             # Routing, scheduling, permissions, retry, metrics
 │   ├── tools/
-│   │   └── web.py          # Tools: Search, Browser (Async)
+│   │   └── web.py              # Search and browser tools with metadata
 │   └── memory/
-│       └── store.py        # Append-Only Knowledge Store & Vector Interface
+│       └── store.py            # Append-only knowledge store with vector search
+└── tests/
+    ├── test_types.py           # 15 tests — models, enums, serialization
+    ├── test_memory.py          # 13 tests — VectorStore, MemoryStore
+    ├── test_gateway.py         # 18 tests — dispatch, permissions, retry, completion
+    ├── test_hooks.py           #  5 tests — ordering, fail-open, context merging
+    ├── test_errors.py          #  9 tests — hierarchy, context propagation
+    ├── test_config.py          #  6 tests — defaults, immutability
+    ├── test_tools.py           #  5 tests — search, browser, metadata
+    └── test_integration.py     #  3 tests — full pipeline E2E
 ```
 
 ---
 
-## 📘 Detailed Component Guide
+## Task Lifecycle
 
-### Task Lifecycle
-Tasks flow through defined states in [`kingclaw/types.py`](kingclaw/types.py):
-1.  `PENDING`: Created by Planner or User.
-2.  `IN_PROGRESS`: Assigned to an Agent.
-3.  `COMPLETED`: Agent successfully finished.
-4.  `FAILED`: Error occurred (retries handled by Gateway).
-
-### The Event Loop
-1.  **Planner** emits `TASK_CREATED` events (e.g., "Find sources", "Crawl sources").
-2.  **Gateway** adds them to the schedule.
-3.  **Gateway** picks a pending task and dispatches it to the assigned Agent.
-4.  **Agent** handles the task:
-    *   May emit `TOOL_CALLED` -> Gateway executes tool -> returns `TOOL_RESULT`.
-    *   May emit `KNOWLEDGE_ADDED` -> stored in Memory.
-    *   Finally emits `TASK_UPDATED` (status=`COMPLETED`).
-5.  **Gateway** checks dependencies and triggers the next task.
-
-### Observability
-All actions are recorded. You can inspect `session_log.json` to see exactly what happened:
-```json
-{
-  "events": [
-    {
-      "type": "task_created",
-      "content": "Research batteries...",
-      "source": "user"
-    },
-    {
-      "type": "tool_called",
-      "content": { "tool": "search", "args": { "query": "..." } },
-      "source": "discovery"
-    }
-  ]
-}
 ```
+PENDING ──► BLOCKED ──► IN_PROGRESS ──► COMPLETED
+                │               │
+                │               └──► FAILED ──► (retry) ──► IN_PROGRESS
+                │                       │
+                │                       └──► (max retries) ──► FAILED (terminal)
+                │
+                └──► CANCELLED
+```
+
+- **PENDING** — created, no unmet dependencies, waiting for dispatch
+- **BLOCKED** — dependencies not yet complete; auto-dispatched when they resolve
+- **IN_PROGRESS** — assigned agent is executing
+- **COMPLETED** — agent reported success; triggers `_check_unblocked_tasks()`
+- **FAILED** — error occurred; retried up to `max_retries` with exponential backoff
+- **CANCELLED** — manually or programmatically cancelled
 
 ---
 
-## 🛠 Developer Guide
+## Developer Guide
 
 ### Adding a New Agent
-1.  Inherit from `BaseAgent` in `kingclaw/agents/base.py`.
-2.  Implement `handle_task(task, context)`.
-3.  Register it in `main.py` via `gateway.register_agent()`.
-4.  Add it to the `RoutingTable` in `kingclaw/gateway/core.py`.
+
+1. Inherit from `BaseAgent` in [`kingclaw/agents/base.py`](kingclaw/agents/base.py)
+2. Implement `async handle_task(self, session, task)`
+3. Use helpers: `emit_tool_call()`, `emit_subtask()`, `complete_task()`, `fail_task()`
+4. Register in `main.py` via `gateway.register_agent(agent, allowed_tools=[...])`
 
 ### Adding a Tool
-1.  Create an async function in `kingclaw/tools/`.
-2.  Register it in `main.py` via `gateway.register_tool("name", func)`.
-3.  Grant permission to specific agents via `allowed_tools=["name"]`.
+
+1. Create an async function in `kingclaw/tools/`
+2. Add it to `TOOL_METADATA` with concurrency and timeout settings
+3. Register in `main.py` — tools from `TOOL_METADATA` are auto-registered
+4. Grant permission to specific agents via `allowed_tools`
+
+### Adding a Hook
+
+```python
+from kingclaw.hooks import Hook, HookPhase
+
+async def log_tool_call(session, ctx):
+    print(f"Tool called: {ctx.get('tool_call')}")
+    return None  # or return dict to merge into context
+
+gateway.hooks.register(
+    Hook(phase=HookPhase.PRE_TOOL, name="log_calls", fn=log_tool_call, priority=0)
+)
+```
 
 ### Connecting Real LLMs
-Currently, `kingclaw/agents/impl.py` uses mock logic. To make this "real":
-1.  Install `openai` or `anthropic` SDK.
-2.  In `PlannerAgent`, `UnderstandingAgent`, `SynthesisAgent`:
-    *   Replace the mock logic with an API call.
-    *   Use the `Task` description as the prompt.
-    *   Parse the LLM response into the expected output format.
+
+The agents in `impl.py` use `mock_llm_call()`. To make this real:
+
+1. Install `anthropic` or `openai` SDK
+2. Replace mock logic in `PlannerAgent`, `UnderstandingAgent`, `SynthesisAgent` with API calls
+3. Use `task.description` as the prompt and parse the response into the expected output
+
+### Connecting Real Tools
+
+- **Search**: Replace `search_tool` with SerpAPI, Brave Search, or Tavily
+- **Browser**: Replace `browser_tool` with Playwright (`pip install playwright`)
+- **Vector DB**: Swap `VectorStore` for ChromaDB or FAISS — the interface is `add()` and `search()`
 
 ---
 
-## 🗺 Roadmap
+## Roadmap
 
-- [x] **Task-Driven Architecture**: Fully implemented.
-- [x] **Gateway Orchestration**: Routing table and task scheduling.
-- [x] **Structured Observability**: Event sourcing and session logs.
-- [ ] **LLM Integration**: Connect to OpenAI/Ollama.
-- [ ] **Real Browser**: Replace stubbed `browser_tool` with `playwright`.
-- [ ] **Vector DB**: Replace in-memory list with ChromaDB or FAISS.
-- [ ] **API Layer**: Wrap `Gateway` in FastAPI for a React/Next.js frontend.
-- [ ] **Human-in-the-Loop**: Allow the Gateway to pause and ask the User for clarification during execution.
+- [x] Task-driven architecture with dependency resolution
+- [x] Gateway orchestration with routing table and scheduling
+- [x] Event sourcing and session logs
+- [x] Tool permission enforcement
+- [x] Hook system (pre/post lifecycle phases)
+- [x] Retry with exponential backoff
+- [x] Session metrics and completion signaling
+- [x] Custom error hierarchy
+- [x] Frozen configuration dataclasses
+- [x] Test suite (74 tests, 93% coverage)
+- [ ] LLM integration (Anthropic / OpenAI / Ollama)
+- [ ] Real browser via Playwright
+- [ ] Vector DB (ChromaDB or FAISS)
+- [ ] FastAPI layer for frontend integration
+- [ ] Human-in-the-loop (Gateway pauses for user clarification)
+- [ ] Concurrent tool execution (parallel dispatch for concurrent-safe tools)
+- [ ] Persistent session storage (SQLite / PostgreSQL)
 
 ---
 
-*Built with 🦀 by the KingClaw Team.*
+*Built by the KingClaw Team.*
